@@ -1,0 +1,96 @@
+name: Kimi usage regression
+on:
+  push:
+    branches: [ci/kimi-usage-check]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 6f8f8212a0cd3206510fa7ce0902bcb0382b8f0d
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Reproduce on upstream
+        run: |
+          git apply - <<'PATCH'
+          --- a/internal/llm/usage_resolver_test.go
+          +++ b/internal/llm/usage_resolver_test.go
+          @@ -28,6 +28,24 @@
+           	}
+           	if usage.CompletionTokens != 20 {
+           		t.Errorf("CompletionTokens = %d, want 20", usage.CompletionTokens)
+          +	}
+          +}
+          +
+          +func TestResolveUsageKimiCacheWrites(t *testing.T) {
+          +	const usage = `{"usage": {
+          +		"prompt_tokens": 100,
+          +		"completion_tokens": 20,
+          +		"prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 30}
+          +	}}`
+          +
+          +	for _, raw := range []string{usage, `{"data":` + usage + `}`} {
+          +		got := resolveUsage([]byte(raw))
+          +		if got == nil {
+          +			t.Fatalf("resolveUsage(%s) returned nil", raw)
+          +		}
+          +		if got.CacheWriteTokens != 30 || got.CacheReadTokens != 60 || got.TotalTokens != 120 {
+          +			t.Errorf("resolveUsage(%s) = %+v, want 30 written, 60 read and 120 total", raw, got)
+          +		}
+           	}
+           }
+           
+          PATCH
+          if make test PACKAGES='-run TestResolveUsageKimiCacheWrites internal/llm/usage_resolver.go internal/llm/usage_resolver_test.go' > /tmp/before 2>&1; then
+            echo 'Expected a failing regression on the base revision'
+            exit 1
+          fi
+          cat /tmp/before
+          test "$(grep -c 'CacheWriteTokens:0' /tmp/before)" -eq 2
+      - name: Verify accounting
+        run: |
+          git apply - <<'PATCH'
+          --- a/internal/llm/usage_resolver.go
+          +++ b/internal/llm/usage_resolver.go
+          @@ -51,6 +51,8 @@
+           	"data.usage.cache_creation_input_tokens",                 // wrapped Anthropic-compatible proxy
+           	"usage.prompt_tokens_details.cache_creation_tokens",      // ApexRoute / LLM Gateway — proxy normalization of Anthropic cache_creation_input_tokens
+           	"data.usage.prompt_tokens_details.cache_creation_tokens", // wrapped proxy normalization
+          +	"usage.prompt_tokens_details.cache_write_tokens",         // Kimi
+          +	"data.usage.prompt_tokens_details.cache_write_tokens",    // wrapped Kimi
+           }
+           
+           // anthropicCacheReadPathCount is the number of Anthropic-style cache read paths
+          PATCH
+          git diff --check
+          git diff
+          make test PACKAGES='internal/llm/usage_resolver.go internal/llm/usage_resolver_test.go'
+      - name: Check formatting, licensing and vet
+        run: |
+          git add internal/llm/usage_resolver{,_test}.go
+          make check
+          git diff --exit-code
+      - name: Build and inspect review scope
+        run: |
+          make build
+          export PATH="$PWD/dist:$PATH"
+          ln -s opencodereview dist/ocr
+          timeout 45 ocr review --audience agent --background "Check Kimi cache writes and fallback totals" </dev/null || {
+            echo '::notice::No live model configured. Collecting delegated review guidance.'
+            ocr delegate preview
+            ocr delegate rule internal/llm/usage_resolver.go internal/llm/usage_resolver_test.go
+          }
+      - name: Full race tests
+        run: |
+          make test > /tmp/race 2>&1 || { grep -B 4 -A 10 -E 'FAIL|panic:|DATA RACE' /tmp/race | tail -150; exit 1; }
+          grep '^ok' /tmp/race | tail -50
+      - name: Coverage
+        if: always() && !cancelled()
+        run: make coverage
